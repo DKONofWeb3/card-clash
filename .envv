@@ -1,0 +1,15 @@
+fig
+PORT=4000
+NODE_ENV=production
+
+# SQLite database (local file)
+DATABASE_URL="file:./db/dev.db"
+
+# Game + match configuration
+SAFE_FEE_BPS=500
+RISK_FEE_BPS=1000
+TURN_MS=15000
+MATCH_MS=300000
+
+# Treasury or system wallet (can stay as placeholder)
+TREASURY_ADDR=0xf496D0d2a046e4993786Cdb6DAA301Bc65986758
