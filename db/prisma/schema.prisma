@@ -1,0 +1,58 @@
+datasource db {
+  provider = "mysql"
+  url      = "mysql://whot_dev:whot_dev_pass@localhost:3306/whot_ton"
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+/* --- Core tables for MVP --- */
+
+model User {
+  id        Int      @id @default(autoincrement())
+  wallet    String   @unique
+  tgId      BigInt?
+  username  String?
+  createdAt DateTime @default(now())
+}
+
+model Match {
+  id           BigInt   @id @default(autoincrement())
+  mode         String
+  stake        Decimal  @db.Decimal(18,8)
+  feeBps       Int
+  status       String
+  skillsEnabled Boolean @default(false)
+  escrowAddr   String?
+  playersJson  Json
+  funded       Boolean   @default(false)
+  winnerWallet String?
+  seedCommitP1 String?
+  seedCommitP2 String?
+  serverCommit String?
+  seedRevealP1 String?
+  seedRevealP2 String?
+  serverSalt   String?
+  createdAt    DateTime  @default(now())
+
+  moves        MatchMove[]
+}
+
+model MatchMove {
+  id           BigInt   @id @default(autoincrement())
+  matchId      BigInt
+  playerWallet String
+  moveJson     Json
+  // Give seq a default so backfilled rows are valid; keep unique (matchId, seq)
+  seq          Int      @default(1)
+  prevHash     String?
+  // Give hash a default so existing rows can be migrated
+  hash         String   @default("")
+  createdAt    DateTime @default(now())
+
+  Match Match @relation(fields: [matchId], references: [id])
+
+  @@index([matchId, seq], map: "idx_match_seq")
+  @@unique([matchId, seq], map: "uniq_match_seq")
+}

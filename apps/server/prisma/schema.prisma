@@ -1,0 +1,45 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Match {
+  id             Int      @id @default(autoincrement())   // Int + autoincrement works on SQLite
+  createdAt      DateTime @default(now())
+  status         String
+  mode           String
+  stake          String
+  feeBps         Int
+  winnerWallet   String?
+  playersJson    Json
+
+  // commit / reveal
+  seedCommitP1   String?
+  seedCommitP2   String?
+  seedRevealP1   String?
+  seedRevealP2   String?
+  serverCommit   String?
+  serverSalt     String?
+
+  // skills
+  skillsEnabled  Boolean  @default(false)
+
+  moves          MatchMove[]
+}
+
+model MatchMove {
+  id           Int      @id @default(autoincrement())      // Int + autoincrement
+  createdAt    DateTime @default(now())
+  matchId      Int
+  playerWallet String
+  moveJson     Json
+  seq          Int
+  prevHash     String?
+  hash         String
+
+  match        Match    @relation(fields: [matchId], references: [id], onDelete: Cascade)
+}

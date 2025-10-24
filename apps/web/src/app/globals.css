@@ -1,0 +1,68 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+
+:root {
+  --bg: #0a0b10;
+  --card: rgba(255,255,255,0.06);
+  --border: rgba(255,255,255,0.12);
+  --accent:  #7c5cff; /* neon violet */
+  --accent-2:#22d3ee; /* cyan */
+}
+
+html, body, #__next { height: 100%; background: #070b1a; }
+body {
+  margin: 0; 
+  overflow-x: hidden;
+  @apply text-white;
+  background:
+    radial-gradient(1000px 600px at 10% -10%, rgba(124,92,255,0.25), transparent 60%),
+    radial-gradient(800px 500px at 110% 10%, rgba(34,211,238,0.18), transparent 60%),
+    radial-gradient(600px 400px at 50% 120%, rgba(124,92,255,0.15), transparent 60%),
+    var(--bg);
+}
+
+.glass {
+  background: var(--card);
+  backdrop-filter: blur(10px);
+  border: 1px solid var(--border);
+  border-radius: 1.25rem; /* 2xl-ish */
+}
+
+.btn {
+  @apply inline-flex items-center justify-center px-4 py-2 rounded-2xl font-medium transition;
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  box-shadow: 0 10px 30px rgba(124,92,255,0.35);
+}
+.btn:hover { filter: brightness(1.08); transform: translateY(-1px); }
+.btn:active { transform: translateY(0); }
+
+.btn-ghost {
+  @apply inline-flex items-center justify-center px-4 py-2 rounded-2xl font-medium transition border;
+  border-color: var(--border);
+  background: rgba(255,255,255,0.02);
+}
+.btn-ghost:hover { background: rgba(255,255,255,0.06); }
+
+.input {
+  @apply w-full px-4 py-2 rounded-2xl focus:outline-none bg-transparent border;
+  border-color: var(--border);
+}
+.badge {
+  @apply inline-flex items-center rounded-xl px-2.5 py-1 text-xs;
+  background: rgba(124,92,255,0.2);
+  border: 1px solid rgba(124,92,255,0.35);
+}
+
+/* apps/web/src/app/globals.css (append at the end) */
+
+@keyframes deckFlash {
+  0%   { box-shadow: 0 0 0px rgba(255,255,255,0); transform: scale(1); }
+  35%  { box-shadow: 0 0 24px rgba(255,255,255,0.55); transform: scale(1.03); }
+  100% { box-shadow: 0 0 0px rgba(255,255,255,0); transform: scale(1); }
+}
+
+.deck-flash {
+  animation: deckFlash 420ms ease-out;
+}
