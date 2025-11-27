@@ -1,5 +1,5 @@
 'use client'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, useCallback } from 'react'
 import { io, Socket } from 'socket.io-client'
 import Image from 'next/image'
 import { motion, AnimatePresence } from 'framer-motion'
@@ -36,7 +36,8 @@ export default function Board({
   const [xrayUntil, setXrayUntil] = useState<number | null>(null)
 
   // FX
-  const [fx, setFx] = useState<null | { from: DOMRect; to: DOMRect; card: AnyCard; last: boolean }>(null)
+  const [fx, setFx] =
+    useState<null | { from: DOMRect; to: DOMRect; card: AnyCard; last: boolean }>(null)
   const [recycleFan, setRecycleFan] = useState<{ count: number; at: number } | null>(null)
   const [deckFlashAt, setDeckFlashAt] = useState<number | null>(null)
   const shuffleSfxRef = useRef<HTMLAudioElement | null>(null)
@@ -49,7 +50,10 @@ export default function Board({
   const winner =
     state?.status === 'COMPLETE'
       ? (state.winner ??
-          state.players.find((p: string) => (Array.isArray(state.hands[p]) ? state.hands[p].length : 0) === 0) ??
+          state.players.find(
+            (p: string) =>
+              (Array.isArray(state.hands[p]) ? state.hands[p].length : 0) === 0,
+          ) ??
           null)
       : null
   const [showWinnerNow, setShowWinnerNow] = useState(false)
@@ -70,9 +74,12 @@ export default function Board({
 
   /* ---------------- data fetch ---------------- */
   const fetchPersonal = async () => {
-    const r = await get<{ ok: boolean; state: any; deadline?: number | null; matchDeadline?: number | null }>(
-      `/api/game/state/${matchId}?wallet=${encodeURIComponent(wallet)}`
-    )
+    const r = await get<{
+      ok: boolean
+      state: any
+      deadline?: number | null
+      matchDeadline?: number | null
+    }>(`/api/game/state/${matchId}?wallet=${encodeURIComponent(wallet)}`)
     const s = r.state
     setState(s)
     setDeadline(r.deadline ?? null)
@@ -163,16 +170,23 @@ export default function Board({
       }
       if (event?.type === 'skill') {
         if (event.skill === 'PEEK' && event.by === wallet) {
-          const ms = event?.ms ?? event?.data?.until ? Math.max(0, (event.data.until as number) - Date.now()) : 5000
+          const ms =
+            event?.ms ??
+            (event?.data?.until
+              ? Math.max(0, (event.data.until as number) - Date.now())
+              : 5000)
           setXrayUntil(Date.now() + (ms || 5000))
           setToast('Peek active (x-ray 5s)')
           setTimeout(() => setToast(null), 1000)
         } else if (event.skill === 'AMPLIFY' && event.by === wallet) {
-          setToast('Amplify primed'); setTimeout(() => setToast(null), 900)
+          setToast('Amplify primed')
+          setTimeout(() => setToast(null), 900)
         } else if (event.skill === 'SHIELD' && event.by === wallet) {
-          setToast('Shield primed'); setTimeout(() => setToast(null), 900)
+          setToast('Shield primed')
+          setTimeout(() => setToast(null), 900)
         } else if (event.skill === 'TIME_THIEF' && event.by === wallet) {
-          setToast('Time adjusted'); setTimeout(() => setToast(null), 900)
+          setToast('Time adjusted')
+          setTimeout(() => setToast(null), 900)
         }
       }
     }
@@ -191,7 +205,10 @@ export default function Board({
     const yourTurn = state.turn === wallet
     setCanDraw(yourTurn)
 
-    if (!yourTurn) { setLegal([]); return }
+    if (!yourTurn) {
+      setLegal([])
+      return
+    }
     const l: AnyCard[] = []
     for (const c of hand) {
       if (!state.top || c.shape === state.top.shape || c.value === state.top.value) {
@@ -200,6 +217,16 @@ export default function Board({
     }
     setLegal(l)
   }, [state, hand, wallet])
+
+  // ✅ Hand expects a predicate, not an array.
+  const isLegal = useCallback(
+    (c: AnyCard) =>
+      legal.some(
+        (x) =>
+          String(x.shape) === String(c.shape) && String(x.value) === String(c.value),
+      ),
+    [legal],
+  )
 
   /* ---------------- winner modal timing ---------------- */
   useEffect(() => {
@@ -216,19 +243,25 @@ export default function Board({
     if (!state || payoutOnce.current) return
     if (state.status === 'COMPLETE' && state.winner && state.winner === wallet) {
       payoutOnce.current = true
-      // optional on-chain payout hook, keep silent if not present
-      try { /* await ocPayout(matchId, wallet) */ } catch {}
+      try {
+        /* await ocPayout(matchId, wallet) */
+      } catch {}
     }
   }, [state?.status, state?.winner, wallet, matchId, state])
 
-  const youCount = Array.isArray(state?.hands?.[wallet]) ? state.hands[wallet].length : hand.length
-  const oppWallet = useMemo(() => state?.players?.find((w: string) => w !== wallet) ?? 'opponent', [state, wallet])
+  const youCount = Array.isArray(state?.hands?.[wallet])
+    ? state.hands[wallet].length
+    : hand.length
+  const oppWallet = useMemo(
+    () => state?.players?.find((w: string) => w !== wallet) ?? 'opponent',
+    [state, wallet],
+  )
   const oppCount =
     typeof state?.hands?.[oppWallet] === 'number'
       ? state.hands[oppWallet]
       : Array.isArray(state?.hands?.[oppWallet])
-      ? state.hands[oppWallet].length
-      : 0
+        ? state.hands[oppWallet].length
+        : 0
 
   async function sendMove(move: { type: 'draw' } | { type: 'play'; card: AnyCard }) {
     try {
@@ -241,11 +274,17 @@ export default function Board({
     }
   }
 
-  // called by Hand — capture DOMRect to animate to pile
-  const handlePlay = async (card: AnyCard, fromRect: DOMRect, isLast: boolean) => {
+  // 🔧 Make extra args optional so Hand can just call onPlay(card)
+  const handlePlay = async (card: AnyCard, fromRect?: DOMRect, isLast?: boolean) => {
     const toRect = pileRef.current?.getBoundingClientRect()
-    if (!animationsOn || !toRect) { await sendMove({ type: 'play', card }); return }
-    setFx({ from: fromRect, to: toRect, card, last: isLast })
+
+    // If we don’t have a source rect (Hand didn’t send it), just perform the move.
+    if (!animationsOn || !toRect || !fromRect) {
+      await sendMove({ type: 'play', card })
+      return
+    }
+
+    setFx({ from: fromRect, to: toRect, card, last: !!isLast })
     await sendMove({ type: 'play', card })
   }
 
@@ -280,11 +319,14 @@ export default function Board({
         setToast('Peek active (x-ray 5s)')
         setTimeout(() => setToast(null), 1000)
       } else if (skill === 'AMPLIFY') {
-        setToast('Amplify primed'); setTimeout(() => setToast(null), 900)
+        setToast('Amplify primed')
+        setTimeout(() => setToast(null), 900)
       } else if (skill === 'SHIELD') {
-        setToast('Shield primed'); setTimeout(() => setToast(null), 900)
+        setToast('Shield primed')
+        setTimeout(() => setToast(null), 900)
       } else if (skill === 'TIME_THIEF') {
-        setToast('Time adjusted'); setTimeout(() => setToast(null), 900)
+        setToast('Time adjusted')
+        setTimeout(() => setToast(null), 900)
       }
     } catch (e: any) {
       setError(e?.message || 'Skill failed')
@@ -332,18 +374,27 @@ export default function Board({
           <div className="font-medium">
             Turn: <span className="font-bold">{yourTurn ? 'You' : 'Opponent'}</span>
           </div>
-          <div className="opacity-80">Top: {state?.top ? `${state.top.value} ${state.top.shape}` : '—'}</div>
+          <div className="opacity-80">
+            Top: {state?.top ? `${state.top.value} ${state.top.shape}` : '—'}
+          </div>
           <div
             ref={deckRef}
-            className={`opacity-80 transition ring-1 ring-transparent rounded-md px-1 ${deckFlashAt && Date.now()-deckFlashAt < 300 ? 'bg-white/10 ring-white/30' : ''}`}
+            className={`opacity-80 transition ring-1 ring-transparent rounded-md px-1 ${
+              deckFlashAt && Date.now() - (deckFlashAt ?? 0) < 300
+                ? 'bg-white/10 ring-white/30'
+                : ''
+            }`}
           >
             Deck: {state?.deckCount ?? state?.deck?.length ?? '—'}
           </div>
           <div className="opacity-80">
-            Pot: {pot ? `${pot} TEST` : '—'}{mode ? ` • ${mode}` : ''}
+            Pot: {pot ? `${pot} TEST` : '—'}
+            {mode ? ` • ${mode}` : ''}
           </div>
           <div className="opacity-70">{deadline ? `Move: ${moveSeconds}s` : ''}</div>
-          <div className="opacity-70">{matchDeadline ? `Match: ${matchSeconds}s` : ''}</div>
+          <div className="opacity-70">
+            {matchDeadline ? `Match: ${matchSeconds}s` : ''}
+          </div>
         </div>
 
         {/* Opponent covered hand + optional x-ray veil */}
@@ -358,7 +409,8 @@ export default function Board({
           </div>
           {showXray && (
             <div className="mt-1 text-center text-[11px] text-cyan-300/90">
-              👁 X-ray vision (Peek) — {Math.max(Math.ceil(((xrayUntil as number) - Date.now())/1000),1)}s
+              👁 X-ray vision (Peek) —{' '}
+              {Math.max(Math.ceil(((xrayUntil as number) - Date.now()) / 1000), 1)}s
             </div>
           )}
         </div>
@@ -370,31 +422,46 @@ export default function Board({
           <div className="flex flex-wrap gap-8 items-center justify-center">
             {equippedSkill === 'PEEK' && (
               <SkillChip
-                label="Peek" subtitle="x-ray 5s" hotkey="Q" glow="cyan"
+                label="Peek"
+                subtitle="x-ray 5s"
+                hotkey="Q"
+                glow="cyan"
                 disabled={!skillsEnabled || !yourTurn || skillBusy !== null}
-                busy={skillBusy === 'PEEK'} active={showXray}
+                busy={skillBusy === 'PEEK'}
+                active={showXray}
                 onClick={() => activateSkill('PEEK')}
               />
             )}
             {equippedSkill === 'AMPLIFY' && (
               <SkillChip
-                label="Amplify" subtitle="next action x2" hotkey="W" glow="violet"
+                label="Amplify"
+                subtitle="next action x2"
+                hotkey="W"
+                glow="violet"
                 disabled={!skillsEnabled || !yourTurn || amplifyPrimed || skillBusy !== null}
-                busy={skillBusy === 'AMPLIFY'} active={amplifyPrimed}
+                busy={skillBusy === 'AMPLIFY'}
+                active={amplifyPrimed}
                 onClick={() => activateSkill('AMPLIFY')}
               />
             )}
             {equippedSkill === 'SHIELD' && (
               <SkillChip
-                label="Shield" subtitle="negate next" hotkey="E" glow="emerald"
+                label="Shield"
+                subtitle="negate next"
+                hotkey="E"
+                glow="emerald"
                 disabled={!skillsEnabled || !yourTurn || shieldPrimed || skillBusy !== null}
-                busy={skillBusy === 'SHIELD'} active={shieldPrimed}
+                busy={skillBusy === 'SHIELD'}
+                active={shieldPrimed}
                 onClick={() => activateSkill('SHIELD')}
               />
             )}
             {equippedSkill === 'TIME_THIEF' && (
               <SkillChip
-                label="Time Thief" subtitle="+5s / −5s" hotkey="R" glow="amber"
+                label="Time Thief"
+                subtitle="+5s / −5s"
+                hotkey="R"
+                glow="amber"
                 disabled={!skillsEnabled || !yourTurn || skillBusy !== null}
                 busy={skillBusy === 'TIME_THIEF'}
                 onClick={() => activateSkill('TIME_THIEF')}
@@ -412,8 +479,11 @@ export default function Board({
             <div className="flex items-center gap-3">
               <div
                 className={`rounded-2xl border w-16 h-24 grid place-items-center text-white/80
-                            bg-white/[0.06] border-white/20 ring-1 ring-white/10
-                            ${deckFlashAt && Date.now()-deckFlashAt < 300 ? 'animate-pulse bg-white/10' : ''}`}
+                            bg-white/[0.06] border-white/20 ring-1 ring-white/10 ${
+                              deckFlashAt && Date.now() - (deckFlashAt ?? 0) < 300
+                                ? 'animate-pulse bg-white/10'
+                                : ''
+                            }`}
               >
                 {state?.deckCount ?? state?.deck?.length ?? '—'}
               </div>
@@ -428,7 +498,13 @@ export default function Board({
             >
               {state?.top ? (
                 <>
-                  <Image src={`/cards/${state.top.shape}.svg`} alt="top" fill sizes="80px" className="object-cover" />
+                  <Image
+                    src={`/cards/${state.top.shape}.svg`}
+                    alt="top"
+                    fill
+                    sizes="80px"
+                    className="object-cover"
+                  />
                   <div className="absolute top-1 left-1 px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-black/60 text-white">
                     {state.top.value}
                   </div>
@@ -457,7 +533,9 @@ export default function Board({
       {/* My hand + actions */}
       <div className="sticky bottom-0 z-30 bg-gradient-to-t from-slate-950 to-slate-950/70 border-t border-white/10 px-3 pt-2 pb-3">
         <div className="flex items-center justify-between mb-2">
-          <div className="text-white/80 text-sm">You: {wallet.slice(0, 10)} — Cards: {youCount}</div>
+          <div className="text-white/80 text-sm">
+            You: {wallet.slice(0, 10)} — Cards: {youCount}
+          </div>
           <div className={`text-sm ${yourTurn ? 'text-emerald-400' : 'text-white/60'}`}>
             {yourTurn ? 'Your turn' : 'Opponent turn'}
           </div>
@@ -465,9 +543,9 @@ export default function Board({
 
         <Hand
           cards={hand}
-          legal={legal}
+          legal={isLegal}
           canDraw={state?.status === 'ACTIVE' && state?.turn === wallet}
-          onPlay={handlePlay}
+          onPlay={(card) => handlePlay(card)}   // ✅ matches Hand’s type
           onDraw={handleDraw}
         />
       </div>
@@ -488,18 +566,21 @@ export default function Board({
         <div className="fixed inset-0 bg-black/60 grid place-items-center z-40">
           <div className="bg-white rounded-2xl p-6 w-80 text-center">
             <div className="text-2xl font-bold mb-2">
-              {winner === wallet ? 'You Win! 🎉' : (winner ? 'You Lost' : 'Draw')}
+              {winner === wallet ? 'You Win! 🎉' : winner ? 'You Lost' : 'Draw'}
             </div>
             {state?.timeoutResult?.sums && (
               <div className="text-sm text-slate-600 mb-2">
-                Timeout sums — You: {(state.timeoutResult.sums[wallet] ?? '—')}, Opp:{' '}
+                Timeout sums — You: {state.timeoutResult.sums[wallet] ?? '—'}, Opp:{' '}
                 {(() => {
-                  const opp = (state.players||[]).find((p:string)=>p!==wallet)
-                  return opp ? (state.timeoutResult.sums[opp] ?? '—') : '—'
+                  const opp = (state.players || []).find((p: string) => p !== wallet)
+                  return opp ? state.timeoutResult.sums[opp] ?? '—' : '—'
                 })()}
               </div>
             )}
-            <button onClick={() => location.reload()} className="mt-2 inline-block px-4 py-2 rounded-xl bg-slate-900 text-white">
+            <button
+              onClick={() => location.reload()}
+              className="mt-2 inline-block px-4 py-2 rounded-xl bg-slate-900 text-white"
+            >
               Close
             </button>
           </div>
@@ -523,23 +604,34 @@ export default function Board({
 
 /* ------------- Skill Chip ------------- */
 function SkillChip({
-  label, subtitle, hotkey, glow,
-  disabled, busy, active, onClick
+  label,
+  subtitle,
+  hotkey,
+  glow,
+  disabled,
+  busy,
+  active,
+  onClick,
 }: {
   label: string
   subtitle?: string
   hotkey?: string
-  glow?: 'cyan'|'violet'|'emerald'|'amber'
+  glow?: 'cyan' | 'violet' | 'emerald' | 'amber'
   disabled?: boolean
   busy?: boolean
   active?: boolean
   onClick?: () => void
 }) {
-  const glowRing = glow === 'cyan' ? 'ring-cyan-300/50 shadow-[0_0_20px_rgba(34,211,238,0.25)]'
-                  : glow === 'violet' ? 'ring-violet-300/50 shadow-[0_0_20px_rgba(196,181,253,0.25)]'
-                  : glow === 'emerald' ? 'ring-emerald-300/50 shadow-[0_0_20px_rgba(52,211,153,0.25)]'
-                  : glow === 'amber' ? 'ring-amber-300/50 shadow-[0_0_20px_rgba(252,211,77,0.25)]'
-                  : 'ring-white/20'
+  const glowRing =
+    glow === 'cyan'
+      ? 'ring-cyan-300/50 shadow-[0_0_20px_rgba(34,211,238,0.25)]'
+      : glow === 'violet'
+        ? 'ring-violet-300/50 shadow-[0_0_20px_rgba(196,181,253,0.25)]'
+        : glow === 'emerald'
+          ? 'ring-emerald-300/50 shadow-[0_0_20px_rgba(52,211,153,0.25)]'
+          : glow === 'amber'
+            ? 'ring-amber-300/50 shadow-[0_0_20px_rgba(252,211,77,0.25)]'
+            : 'ring-white/20'
 
   return (
     <button
@@ -552,7 +644,11 @@ function SkillChip({
     >
       <div className="text-sm font-semibold text-white flex items-center gap-2">
         <span>{label}</span>
-        {hotkey && <kbd className="text-[10px] px-1.5 py-0.5 rounded bg-black/40 border border-white/20">{hotkey}</kbd>}
+        {hotkey && (
+          <kbd className="text-[10px] px-1.5 py-0.5 rounded bg-black/40 border border-white/20">
+            {hotkey}
+          </kbd>
+        )}
         {busy && <span className="text-[10px] opacity-80">…</span>}
       </div>
       {subtitle && <div className="text-[11px] text-white/70">{subtitle}</div>}
@@ -568,18 +664,47 @@ function FlyingCard({
   fx: { from: DOMRect; to: DOMRect; card: AnyCard; last: boolean }
   onDone: () => void
 }) {
-  const start = { x: fx.from.left, y: fx.from.top, w: fx.from.width, h: fx.from.height }
+  const start = {
+    x: fx.from.left,
+    y: fx.from.top,
+    w: fx.from.width,
+    h: fx.from.height,
+  }
   const end = { x: fx.to.left, y: fx.to.top, w: fx.to.width, h: fx.to.height }
 
   const base = {
-    initial: { x: start.x, y: start.y, width: start.w, height: start.h, rotate: 0, scale: 1, opacity: 1 },
-    animate: { x: end.x,   y: end.y,   width: end.w,   height: end.h,   rotate: 0, scale: 1, opacity: 1 },
+    initial: {
+      x: start.x,
+      y: start.y,
+      width: start.w,
+      height: start.h,
+      rotate: 0,
+      scale: 1,
+      opacity: 1,
+    },
+    animate: {
+      x: end.x,
+      y: end.y,
+      width: end.w,
+      height: end.h,
+      rotate: 0,
+      scale: 1,
+      opacity: 1,
+    },
     transition: { duration: 0.45, ease: [0.22, 0.61, 0.36, 1] as any },
   }
 
   const lastKeyframes = fx.last
     ? {
-        initial: { x: start.x, y: start.y, width: start.w, height: start.h, rotate: 0, scale: 1, opacity: 1 },
+        initial: {
+          x: start.x,
+          y: start.y,
+          width: start.w,
+          height: start.h,
+          rotate: 0,
+          scale: 1,
+          opacity: 1,
+        },
         animate: {
           x: [start.x, (start.x + end.x) / 2, end.x],
           y: [start.y, Math.min(start.y, end.y) - 60, end.y],
@@ -599,8 +724,17 @@ function FlyingCard({
       {...(lastKeyframes ?? base)}
       onAnimationComplete={onDone}
     >
-      <div className="relative rounded-2xl overflow-hidden ring-2 ring-white/20 shadow-xl" style={{ width: '100%', height: '100%' }}>
-        <Image src={`/cards/${fx.card.shape}.svg`} alt={`${fx.card.shape} ${fx.card.value}`} fill sizes="100px" className="object-cover" />
+      <div
+        className="relative rounded-2xl overflow-hidden ring-2 ring-white/20 shadow-xl"
+        style={{ width: '100%', height: '100%' }}
+      >
+        <Image
+          src={`/cards/${fx.card.shape}.svg`}
+          alt={`${fx.card.shape} ${fx.card.value}`}
+          fill
+          sizes="100px"
+          className="object-cover"
+        />
         <div className="absolute top-1 left-1 px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-black/60 text-white">
           {fx.card.value}
         </div>
@@ -639,11 +773,29 @@ function RecycleFan({
         <motion.div
           key={it.key}
           className="fixed pointer-events-none z-40"
-          initial={{ x: start.x + it.wobble, y: start.y + it.wobble, rotate: it.angle, opacity: 0.0, scale: 0.9 }}
-          animate={{ x: end.x, y: end.y, rotate: it.angle + 10, opacity: 0.9, scale: 1.0 }}
+          initial={{
+            x: start.x + it.wobble,
+            y: start.y + it.wobble,
+            rotate: it.angle,
+            opacity: 0.0,
+            scale: 0.9,
+          }}
+          animate={{
+            x: end.x,
+            y: end.y,
+            rotate: it.angle + 10,
+            opacity: 0.9,
+            scale: 1.0,
+          }}
           exit={{ opacity: 0 }}
-          transition={{ duration: 0.45, delay: it.delay, ease: [0.22, 0.61, 0.36, 1] }}
-          onAnimationComplete={it.key === items[items.length - 1].key ? onDone : undefined}
+          transition={{
+            duration: 0.45,
+            delay: it.delay,
+            ease: [0.22, 0.61, 0.36, 1],
+          }}
+          onAnimationComplete={
+            it.key === items[items.length - 1].key ? onDone : undefined
+          }
         >
           <div className="w-6 h-9 rounded-md bg-gradient-to-b from-slate-200 to-slate-400 shadow-lg ring-1 ring-white/30" />
         </motion.div>

@@ -1,19 +1,9 @@
-'use client'
+// apps/web/src/providers/WalletProvider.tsx
+// No-op provider: removes all wallet logic for now.
+"use client";
+import React from "react";
 
-import { ReactNode, useState } from 'react'
-import { WagmiProvider } from 'wagmi'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { wagmiConfig } from '@/lib/wagmi'
-
-export default function WalletProvider({ children }: { children: ReactNode }) {
-  // create one QueryClient for the app
-  const [queryClient] = useState(() => new QueryClient())
-
-  return (
-    <WagmiProvider config={wagmiConfig}>
-      <QueryClientProvider client={queryClient}>
-        {children}
-      </QueryClientProvider>
-    </WagmiProvider>
-  )
+export default function WalletProvider({ children }: { children: React.ReactNode }) {
+  return <>{children}</>;
 }
+

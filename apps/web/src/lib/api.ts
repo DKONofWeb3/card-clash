@@ -1,42 +1,79 @@
 // apps/web/src/lib/api.ts
-const BASE =
-  process.env.NEXT_PUBLIC_SERVER_URL?.replace(/\/+$/, '') || 'http://localhost:4000';
+/* API helpers used across the app */
 
-type Json = any;
+export type PublicCard = {
+  id?: string;
+  shape: string;           // 'star' | 'circle' | 'square' | 'triangle' | 'plus' | others from engine
+  value: number | string;  // engine can send number or string
+};
 
-async function request(path: string, init?: RequestInit): Promise<Json> {
-  const url = `${BASE}${path}`;
-  const res = await fetch(url, {
+/** Base URL of the API (no trailing slash). Example: https://cardclash.site */
+const API_BASE = (process.env.NEXT_PUBLIC_API_BASE || '').replace(/\/+$/, '');
+
+/** Build an absolute URL to our backend */
+function url(path: string) {
+  const p = path.startsWith('/') ? path : `/${path}`;
+  return `${API_BASE}${p}`;
+}
+
+/** Parse response as JSON if possible, otherwise return text */
+async function parseMaybeJson(res: Response) {
+  const ct = res.headers.get('content-type') || '';
+  const isJson = ct.includes('application/json');
+  const body = await res.text();
+  try {
+    return isJson ? JSON.parse(body) : JSON.parse(body);
+  } catch {
+    // Not JSON – return plain text so callers can show a helpful message
+    return body;
+  }
+}
+
+/** Throw helpful errors (avoids “Unexpected token '<' …”) */
+function throwHttp(path: string, res: Response, body: any): never {
+  const snippet =
+    typeof body === 'string' ? body.slice(0, 300) : JSON.stringify(body).slice(0, 300);
+  const detail = snippet.replace(/\s+/g, ' ').trim();
+  const msg = `HTTP ${res.status} ${res.statusText} @ ${path} — ${detail || 'No body'}`;
+  const err = new Error(msg);
+  // @ts-expect-error attach debug bits
+  err.status = res.status;
+  // @ts-expect-error
+  err.body = body;
+  throw err;
+}
+
+export async function get<T = any>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url(path), {
+    method: 'GET',
     ...init,
+  });
+  const body = await parseMaybeJson(res);
+  if (!res.ok) throwHttp(path, res, body);
+  return body as T;
+}
+
+export async function post<T = any>(
+  path: string,
+  data?: any,
+  init?: RequestInit,
+): Promise<T> {
+  const res = await fetch(url(path), {
+    method: 'POST',
     headers: {
-      'Content-Type': 'application/json',
+      'content-type': 'application/json',
       ...(init?.headers || {}),
     },
+    body: data !== undefined ? JSON.stringify(data) : undefined,
+    ...init,
   });
-
-  // Make sure we only ever try to parse JSON; otherwise show a helpful error.
-  const contentType = res.headers.get('content-type') || '';
-  if (!contentType.includes('application/json')) {
-    const text = await res.text().catch(() => '');
-    // Common cause: hit Next.js instead of the Express API
-    throw new Error(
-      `Unexpected non-JSON response from ${url}. ` +
-        `Is the server running at ${BASE}? (status ${res.status})`
-    );
-  }
-
-  const data = await res.json().catch(() => ({} as Json));
-  // Our server always returns { ok: boolean, ... } on error paths
-  if (!res.ok || data?.ok === false) {
-    throw new Error(data?.error || `Request failed (${res.status})`);
-  }
-  return data;
+  const body = await parseMaybeJson(res);
+  if (!res.ok) throwHttp(path, res, body);
+  return body as T;
 }
 
-export function get<T = Json>(path: string): Promise<T> {
-  return request(path);
-}
+/** Convenience: small delay */
+export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-export function post<T = Json>(path: string, body?: any): Promise<T> {
-  return request(path, { method: 'POST', body: JSON.stringify(body ?? {}) });
-}
+/** Re-export the base for debugging */
+export const API_BASE_URL = API_BASE;

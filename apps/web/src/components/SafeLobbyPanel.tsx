@@ -1,115 +1,191 @@
 'use client'
-import { useEffect, useState } from 'react'
-import { get, post } from '@/lib/api'
+
+import { useEffect, useState, useCallback } from 'react'
+import { useAccount } from 'wagmi'
+import ConnectAndStake from '@/components/ConnectAndStake'
+import { post, get } from '@/lib/api'
 
 type Props = {
-  wallet: string
-  onMatched: (matchId: string) => void
+  // if provided, will start with this stake selected
+  initialStake?: string
+  // callback when matched -> receives matchId
+  onMatched?: (matchId: string) => void
 }
 
-const SAFE_STAKES = ['1.00', '5.00', '10.00'] // must match server
+const SAFE_STAKES = ['1.00', '5.00', '10.00', '20.00', '50.00', '100.00']
 
-export default function SafeLobbyPanel({ wallet, onMatched }: Props) {
-  const [balance, setBalance] = useState<number | null>(null)
-  const [busy, setBusy] = useState<string | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  const [stake, setStake] = useState<string>(SAFE_STAKES[0])
-  const [queued, setQueued] = useState(false)
+export default function SafeLobbyPanel({ initialStake, onMatched }: Props) {
+  const { address, isConnected } = useAccount()
+  const [stake, setStake] = useState<string>(initialStake ?? SAFE_STAKES[0])
+  const [queued, setQueued] = useState<boolean>(false)
+  const [position, setPosition] = useState<number | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [matchId, setMatchId] = useState<string | null>(null)
+  const [msg, setMsg] = useState<string | null>(null)
 
-  async function refresh() {
+  // join queue
+  const join = async () => {
+    if (!address) return setMsg('Connect your wallet first')
+    setBusy(true)
     try {
-      const r = await get<{ ok: boolean; balance: string }>(`/api/escrow/balance/${wallet}`)
-      setBalance(Number(r.balance || '0'))
-    } catch {
-      setBalance(null)
+      const body = {
+        stake,
+        wallet: address,
+        skillsEnabled: true,
+      }
+      const res = await post('/api/queue/safe', body)
+      if (res?.matched) {
+        // immediate matched
+        setMatchId(res.matchId)
+        setQueued(false)
+        onMatched?.(res.matchId)
+      } else {
+        setQueued(true)
+        setPosition(res.position ?? null)
+        setMsg('Queued — waiting for opponent')
+      }
+    } catch (err: any) {
+      console.error(err)
+      setMsg(err?.message ?? 'Queue failed')
+    } finally {
+      setBusy(false)
     }
   }
-  useEffect(() => { refresh() }, [wallet])
 
-  async function faucet() {
-    setBusy('faucet')
+  // cancel queue
+  const cancel = async () => {
+    if (!address) return
+    setBusy(true)
     try {
-      await post('/api/escrow/faucet', { wallet })
-      await refresh()
-    } catch (e: any) {
-      setError(e?.message || 'Faucet failed')
-      setTimeout(() => setError(null), 1200)
+      const res = await post('/api/queue/safe/cancel', { stake, wallet: address })
+      setQueued(false)
+      setPosition(null)
+      setMsg(res?.ok ? 'Cancelled' : 'Not queued')
+    } catch (err: any) {
+      console.error(err)
+      setMsg('Cancel failed')
     } finally {
-      setBusy(null)
+      setBusy(false)
     }
   }
 
-  async function stakeAndQueue() {
-    setBusy('stake')
+  // poll one-shot pickup that the server stores for quick discovery
+  const checkMatchedStatus = useCallback(async () => {
+    if (!address) return
     try {
-      // lock stake into escrow
-      await post('/api/escrow/stake', { wallet, amount: stake })
-      await refresh()
-
-      // join SAFE queue with same stake; skills can be toggled later if needed
-      const q = await post('/api/queue/safe', { wallet, stake, skillsEnabled: true })
-      if (q.matched && q.matchId) {
-        onMatched(String(q.matchId))
-        return
+      const res = await get(`/api/queue/safe/status/${address}`)
+      if (res?.matched) {
+        setMatchId(res.matchId)
+        setQueued(false)
+        setPosition(null)
+        onMatched?.(res.matchId)
+        setMsg('Match found!')
       }
-      setQueued(true)
+    } catch (err) {
+      // swallow
+    }
+  }, [address, onMatched])
 
-      // poll one-shot status
-      const poll = async () => {
-        const s = await get<{ ok: boolean; matched: boolean; matchId?: string }>(`/api/queue/safe/status/${wallet}`)
-        if (s.matched && s.matchId) onMatched(String(s.matchId))
-        else setTimeout(poll, 1200)
+  useEffect(() => {
+    if (!queued || !address) return
+    // poll every 2s to see if we've been matched (one-shot)
+    const t = setInterval(() => {
+      checkMatchedStatus()
+    }, 2000)
+    return () => clearInterval(t)
+  }, [queued, address, checkMatchedStatus])
+
+  // Reset any message after a few seconds
+  useEffect(() => {
+    if (!msg) return
+    const t = setTimeout(() => setMsg(null), 4000)
+    return () => clearTimeout(t)
+  }, [msg])
+
+  // Free mode quick create-match flow (no stake) — uses /api/match/create
+  const playFreeMode = async () => {
+    if (!address) return setMsg('Connect your wallet first')
+    setBusy(true)
+    try {
+      const players = [{ wallet: address, stake: '0.00' }]
+      const res = await post('/api/match/create', { mode: 'SAFE', stake: '0.00', players, skillsEnabled: false })
+      const id = res?.id
+      if (id) {
+        setMatchId(id)
+        onMatched?.(id)
+        setMsg('Free match created')
+      } else {
+        setMsg('Could not create free match')
       }
-      poll()
-    } catch (e: any) {
-      setError(e?.message || 'Stake/Queue failed')
-      setTimeout(() => setError(null), 1600)
+    } catch (err: any) {
+      console.error(err)
+      setMsg(err?.message ?? 'Free mode failed')
     } finally {
-      setBusy(null)
+      setBusy(false)
     }
   }
 
   return (
-    <div className="rounded-2xl border border-white/10 bg-white/[0.06] p-4 text-white">
-      <div className="text-sm opacity-80 mb-2">Wallet</div>
-      <div className="font-mono text-xs mb-4 break-all">{wallet}</div>
+    <div className="glass p-4 space-y-4">
+      <h3 className="text-lg font-semibold">Safe Lobby</h3>
 
-      <div className="flex items-center gap-3 mb-4">
-        <div className="text-sm">Balance:</div>
-        <div className="text-lg font-semibold">{balance === null ? '—' : balance.toFixed(2)} TEST</div>
-        <button
-          onClick={faucet}
-          disabled={busy !== null}
-          className="ml-auto px-3 py-1.5 rounded-xl bg-white/[0.08] border border-white/20 hover:bg-white/[0.12]"
-        >
-          {busy === 'faucet' ? 'Minting…' : 'Claim 100 TEST'}
-        </button>
-      </div>
+      {!isConnected ? (
+        <>
+          <p className="text-sm opacity-80">Connect a wallet to join Safe matches (fixed stakes).</p>
+          <ConnectAndStake defaultAmount={stake} mode="SAFE" />
+        </>
+      ) : (
+        <>
+          <p className="text-sm opacity-80">Pick a stake. We'll match you with another player who chose the same amount.</p>
 
-      <div className="flex items-center gap-4 mb-4">
-        <div className="text-sm">Stake to play:</div>
-        <div className="flex gap-2">
-          {SAFE_STAKES.map(s => (
-            <button
-              key={s}
-              onClick={() => setStake(s)}
-              className={`px-3 py-1.5 rounded-xl border ${stake===s?'bg-white/[0.14] border-white/30':'bg-white/[0.06] border-white/15 hover:bg-white/[0.1]'}`}
-            >
-              {s} TEST
+          <div className="grid gap-2 grid-cols-3">
+            {SAFE_STAKES.map((s) => (
+              <button
+                key={s}
+                onClick={() => setStake(s)}
+                className={`px-3 py-2 rounded-xl text-sm border ${
+                  stake === s ? 'bg-emerald-500/20 border-emerald-400/40' : 'bg-white/5 border-white/10'
+                }`}
+                disabled={queued || busy}
+              >
+                ${s}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex gap-2">
+            {!queued ? (
+              <button onClick={join} className="btn" disabled={busy}>
+                {busy ? 'Joining…' : `Join $${stake}`}
+              </button>
+            ) : (
+              <button onClick={cancel} className="btn-ghost" disabled={busy}>
+                {busy ? 'Cancelling…' : 'Cancel'}
+              </button>
+            )}
+
+            <button onClick={playFreeMode} className="btn-ghost" disabled={busy}>
+              {busy ? 'Wait…' : 'Play Free Mode'}
             </button>
-          ))}
-        </div>
-        <button
-          onClick={stakeAndQueue}
-          disabled={busy !== null}
-          className="ml-auto px-4 py-2 rounded-xl bg-indigo-600 text-white disabled:opacity-40"
-        >
-          {busy === 'stake' ? 'Queuing…' : 'Stake & Find Opponent'}
-        </button>
-      </div>
+          </div>
 
-      {queued && <div className="text-xs text-white/70">Searching for opponent… you can leave this open.</div>}
-      {error && <div className="mt-2 text-xs text-red-300">{error}</div>}
+          {queued && (
+            <div className="text-sm opacity-80">
+              Queued{position ? ` — position ${position}` : ''}. We’ll notify you when matched.
+            </div>
+          )}
+
+          {matchId && (
+            <div className="text-sm">
+              Matched! Match ID:{' '}
+              <span className="font-mono text-xs">{matchId}</span>
+            </div>
+          )}
+
+          {msg && <div className="text-xs opacity-70">{msg}</div>}
+        </>
+      )}
     </div>
   )
 }
+

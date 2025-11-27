@@ -1,6 +1,6 @@
 "use client";
 
-import { API } from "@/lib/api";
+import { get, post } from "@/lib/api";
 import { useParams, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 
@@ -13,7 +13,7 @@ export default function ResultsPage() {
   useEffect(() => {
     (async () => {
       try {
-        const { data } = await API.get(`/api/match/state/${id}`);
+        const { data } = await get(`/api/match/state/${id}`);
         setWinner(data.match?.winnerWallet ?? null);
       } catch (e: any) {
         setStatus(e?.response?.data?.error || "load failed");

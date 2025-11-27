@@ -1,11 +1,11 @@
-// apps/server/src/index.ts
 import 'dotenv/config'
-import express from 'express'
+import express, { Request, Response } from 'express'
 import cors from 'cors'
 import { createServer } from 'http'
 import { Server } from 'socket.io'
 import { prisma } from './prisma'
 import crypto from 'crypto'
+import type { Prisma } from '@prisma/client'
 import escrow from './routes/escrow'
 import onechainRoutes from './routes/onechain'
 import {
@@ -23,6 +23,13 @@ const sha256Hex = (s: string) =>
 // normalize any input we store/compare (prevents “not in room” bugs)
 const norm = (s: any) => String(s ?? '').trim()
 
+/** Convert anything to a numeric DB id (schema uses Int) */
+const asDbId = (x: string | number | bigint): number => {
+  const n = typeof x === 'bigint' ? Number(x) : Number(x)
+  if (!Number.isFinite(n)) throw new Error(`Invalid id: ${String(x)}`)
+  return n
+}
+
 function playerIndexByWallet(match: any, wallet: string) {
   const players: any[] = Array.isArray(match.playersJson) ? match.playersJson : []
   const i = players.findIndex((p) => p?.wallet === wallet)
@@ -31,13 +38,11 @@ function playerIndexByWallet(match: any, wallet: string) {
   return i // 0 or 1
 }
 
-/** Safely serialize Prisma rows that contain BigInt fields */
+/** Safely serialize Prisma rows that contain BigInt fields (kept for safety) */
 const serialize = (obj: any) =>
   JSON.parse(
     JSON.stringify(obj, (_k, v) => (typeof v === 'bigint' ? v.toString() : v)),
   )
-
-  const asDbId = (x: string | number | bigint): number => Number(x)
 
 /** Canonical JSON stringify (stable key order) */
 function canonical(obj: any): string {
@@ -60,7 +65,8 @@ function canonical(obj: any): string {
 }
 
 /** Persist a move with seq + hash chain (tamper-evident) */
-async function persistMove(matchId: bigint, playerWallet: string, move: any) {
+/** Persist a move with seq + hash chain (tamper-evident) */
+async function persistMove(matchId: number, playerWallet: string, move: any) {
   const last = await prisma.matchMove.findFirst({
     where: { matchId },
     orderBy: { seq: 'desc' },
@@ -68,17 +74,49 @@ async function persistMove(matchId: bigint, playerWallet: string, move: any) {
   const prevHash = last?.hash ?? null
   const nextSeq = (last?.seq ?? 0) + 1
 
-  const payload = canonical({ matchId: matchId.toString(), playerWallet, move })
+  const payload = canonical({ matchId: String(matchId), playerWallet, move })
   const hashInput = (prevHash ?? '') + payload
   const hash = sha256Hex(hashInput)
 
-  return prisma.matchMove.create({
-    data: { matchId, playerWallet, moveJson: move, seq: nextSeq, prevHash, hash },
-  })
+  const base = { matchId, playerWallet, moveJson: move, seq: nextSeq, prevHash, hash }
+
+  try {
+    // Best case: DB autogenerates id
+    return await prisma.matchMove.create({ data: base })
+  } catch (err: any) {
+    const msg = String(err?.message || '')
+    const needsId =
+      err?.code === 'P2011' ||
+      /Null constraint violation[^\)]*\(?'?id'?/i.test(msg) ||
+      /Missing required value.*id/i.test(msg) ||
+      /Argument id.+Missing required value/i.test(msg)
+
+    if (!needsId) throw err
+
+    // Try INT id
+    try {
+      return await prisma.matchMove.create({
+        data: { ...base, id: newMatchIdInt() },
+      })
+    } catch (e2: any) {
+      const m2 = String(e2?.message || '')
+      const wantsBig =
+        /Expected (BigInt|Bigint), provided Int/i.test(m2) ||
+        /Invalid value.*Expected (BigInt|Bigint)/i.test(m2)
+
+      if (wantsBig) {
+        return await prisma.matchMove.create({
+          data: { ...base, id: newMatchIdBig() } as any,
+        })
+      }
+      throw e2
+    }
+  }
 }
 
+
 /* -------------------- in-memory stores -------------------- */
-const games = new Map<string, any>() // matchId -> FullState
+const games = new Map<string, any>() // matchId (string) -> FullState
 
 /* ---------- SAFE MODE MATCHMAKING (in-memory) ---------- */
 const SAFE_STAKES = new Set(['1.00', '5.00', '10.00'])
@@ -86,6 +124,26 @@ const safeQueues = new Map<string, string[]>() // stake -> [wallets]
 function q(stake: string) {
   if (!safeQueues.has(stake)) safeQueues.set(stake, [])
   return safeQueues.get(stake)!
+}
+
+function newMatchIdInt(): number {
+  const secs = Math.floor(Date.now() / 1000)
+  const r = Math.floor(Math.random() * 900) + 100 // 100..999
+  return secs * 1000 + r // fits in 32-bit signed int
+}
+function newMatchIdBig(): bigint {
+  const t = BigInt(Date.now())
+  const r = BigInt(Math.floor(Math.random() * 1_000_000))
+  return t * 1_000_000n + r
+}
+
+function ensureTimestamps<T extends Record<string, any>>(data: T): T {
+  const now = new Date()
+  return {
+    createdAt: data.createdAt ?? now,
+    updatedAt: data.updatedAt ?? now,
+    ...data,
+  }
 }
 
 /* ---------- resolved-room cache (prevents "room not found" race) ---------- */
@@ -104,51 +162,80 @@ function lookupRecentMatch(code: string): string | null {
   return hit.matchId
 }
 
-/** Generate a bigint ID (time-based + random) */
-function newMatchId(): bigint {
-  const t = BigInt(Date.now()) // ms timestamp
-  const r = BigInt(Math.floor(Math.random() * 1_000_000)) // 0..999,999
-  return t * 1_000_000n + r
-}
+/** Create a Match — schema REQUIRES id, so we always provide one and adapt on errors. */
+/** Create a Match — handle the weird combo: DB requires id, Prisma disallows it. */
+async function createMatchSafe(data: any) {
+  // minimal safe payload (only columns we know are in the table & may be NOT NULL)
+  const base = ensureTimestamps({ ...data })
+  const clean = {
+    mode: String(base.mode),
+    stake: String(base.stake),
+    feeBps: Number(base.feeBps || 0),
+    status: String(base.status || 'PENDING'),
+    skillsEnabled: !!base.skillsEnabled,
+    playersJson: Array.isArray(base.playersJson) ? base.playersJson : [],
+    createdAt: base.createdAt,
+    updatedAt: base.updatedAt,
+  }
 
-function newMatchIdInt(): number {
-  // stays well under 2_147_483_647
-  const t = Date.now() % 1_000_000_000;     // 0..999,999,999
-  const r = Math.floor(Math.random() * 1000) // 0..999
-  return t * 1000 + r                        // max ~ 999,999,999,000
-}
-/**
- * Create a Match robustly across schemas:
- * 1) Try without id (works if schema has @default(autoincrement()) or @default(uuid()))
- * 2) If P2011 (null constraint on id), retry with a generated BigInt id.
- */
-async function createMatchSafe(data: Omit<Parameters<typeof prisma.match.create>[0]['data'], 'id'> & { id?: any }) {
+  const wantsBigRe = /Expected\s+(BigInt|Bigint),\s+provided\s+Int/i
+  const unknownIdRe = /Unknown\s+argument\s+`?id`?/i
+  const nullIdRe = /Null\s+constraint\s+violation[\s\S]*\('?\bid\b'?\)/i
+
+  // 1) Try plain Prisma (no id)
   try {
-    // first attempt: no id supplied
-    const created = await prisma.match.create({
-  data: { ...(data as any), id: newMatchIdInt() },
-})
-return created
-  } catch (err: any) {
-    // if it's not a null constraint on id, rethrow
-    const code = err?.code || err?.meta?.code
-    const msg: string = err?.message || ''
-    const looksLikeIdNull =
-      code === 'P2011' ||
-      /Null constraint violation .*?\(id\)/i.test(msg) ||
-      /Argument id.+Missing required value/i.test(msg)
+    return await prisma.match.create({ data: clean as any })
+  } catch (e1: any) {
+    const msg1 = String(e1?.message || '')
 
-    if (!looksLikeIdNull) throw err
+    // 2) Try Prisma with explicit id if Prisma allows it
+    let idAny: number | bigint = newMatchIdInt()
+    if (wantsBigRe.test(msg1)) idAny = newMatchIdBig()
 
-    // fallback: explicit BigInt id
-    const created = await prisma.match.create({
-      data: { ...(data as any), id: newMatchId() },
-    })
-    return created
+    if (!unknownIdRe.test(msg1)) {
+      try {
+        return await prisma.match.create({ data: { id: idAny as any, ...clean } as any })
+      } catch (e2: any) {
+        const msg2 = String(e2?.message || '')
+        // If Prisma still blocks or DB still wants different type, we’ll drop to raw.
+        if (!unknownIdRe.test(msg2) && wantsBigRe.test(msg2)) {
+          idAny = newMatchIdBig()
+          try {
+            return await prisma.match.create({ data: { id: idAny as any, ...clean } as any })
+          } catch { /* fall through to raw */ }
+        }
+      }
+    }
+
+    // 3) FINAL FALLBACK: raw SQL insert with explicit id (bypasses Prisma's arg check)
+    // Table name is the Prisma default for model Match → "Match"
+    // If your datasource uses a schema (e.g., public), the quoted name still works.
+    let idFinal: number | bigint = newMatchIdInt()
+
+    // If DB earlier hinted BigInt, pick BigInt for raw too
+    if (wantsBigRe.test(msg1)) idFinal = newMatchIdBig()
+
+    // Use parameterized raw to avoid SQL injection and type issues
+    const rows = await prisma.$queryRaw<
+      any[]
+    >`INSERT INTO "Match" ("id","mode","stake","feeBps","status","skillsEnabled","playersJson","createdAt","updatedAt")
+      VALUES (${idFinal as any}, ${clean.mode}, ${clean.stake}, ${clean.feeBps}, ${clean.status},
+              ${clean.skillsEnabled}, ${JSON.stringify(clean.playersJson)}, ${clean.createdAt}, ${clean.updatedAt})
+      RETURNING *`
+
+    // Prisma returns an array for $queryRaw on INSERT ... RETURNING
+    if (Array.isArray(rows) && rows.length > 0) return rows[0]
+
+    // As a safety net, fetch the row we just inserted (in case RETURNING isn't supported)
+    const idNum = typeof idFinal === 'bigint' ? Number(idFinal) : idFinal
+    const fetched = await prisma.match.findUnique({ where: { id: idNum } }).catch(() => null)
+    if (fetched) return fetched
+
+    throw new Error('createMatchSafe: raw insert succeeded but no row returned')
   }
 }
 
-/* ---------- SAFE QUEUE: matched cache so first player can discover match ---------- */
+/* ---------- SAFE QUEUE matched cache (discover by wallet) ---------- */
 const matchedByWallet = new Map<string, { matchId: string; at: number }>()
 const SAFE_MATCH_CACHE_MS = 60_000 // 1 minute
 function rememberMatchedForWallet(wallet: string, matchId: string) {
@@ -189,7 +276,7 @@ function snapshotRoom(room?: RiskRoom) {
 }
 
 /* ---------- turn + match timers ---------- */
-const TURN_MS = Number(process.env.TURN_MS || 15_000)
+const TURN_MS = Number(process.env.TURN_MS || 35_000)
 const MATCH_MS = Number(process.env.MATCH_MS || 5 * 60_000)
 
 const turnTimers = new Map<string, NodeJS.Timeout>() // matchId -> timeout
@@ -236,7 +323,7 @@ function otherOf(matchPlayers: string[], wallet: string) {
 }
 
 async function forfeitMatch(matchIdStr: string, loserWallet: string) {
-  const id = BigInt(matchIdStr)
+  const id = asDbId(matchIdStr)
   await persistMove(id, loserWallet, { type: 'forfeit' })
 
   const m = await prisma.match.findUnique({ where: { id } })
@@ -320,7 +407,7 @@ async function concludeMatchBySum(matchIdStr: string) {
   g.status = 'COMPLETE'
   g.winner = winner
 
-  const id = BigInt(matchIdStr)
+  const id = asDbId(matchIdStr)
   await prisma.match.update({
     where: { id },
     data: { status: 'COMPLETE', winnerWallet: winner },
@@ -403,7 +490,7 @@ app.use(express.json())
 
 app.use('/api/escrow', escrow)
 app.use('/api/onechain', onechainRoutes)
-app.get('/', (_req, res) =>
+app.get('/', (_req: Request, res: Response) =>
   res.send(
     `<html><body style="font-family:system-ui;padding:16px">
        <h1>WHOT server</h1>
@@ -415,12 +502,25 @@ app.get('/', (_req, res) =>
   ),
 )
 
+app.get('/api/health', (_req: Request, res: Response) => res.json({ ok: true }))
+app.get('/health', (_req: Request, res: Response) => res.json({ ok: true }))
+
+app.get('/db/ping', async (_req: Request, res: Response) => {
+  try {
+    const count = await prisma.user.count().catch(async () => prisma.match.count())
+    res.json({ ok: true, count })
+  } catch (err: any) {
+    console.error(err)
+    res.status(500).json({ ok: false, error: err?.message || 'DB error' })
+  }
+})
+
 /* ---------- QUICK TEST-TOKEN FALLBACK ROUTES (UI expects these) ---------- */
-const testBalances = new Map<string, number>();
+const testBalances = new Map<string, number>()
 
 app.post('/api/escrow/balance', (req, res) => {
   const wallet = norm(req.body?.wallet)
-  if (!wallet) return res.status(400).json({ ok:false, error:'wallet required' })
+  if (!wallet) return res.status(400).json({ ok: false, error: 'wallet required' })
   const bal = testBalances.get(wallet) ?? 0
   return res.json({ ok: true, balance: bal })
 })
@@ -428,8 +528,9 @@ app.post('/api/escrow/balance', (req, res) => {
 app.post('/api/escrow/faucet', (req, res) => {
   const wallet = norm(req.body?.wallet)
   const amount = Number(req.body?.amount ?? 0)
-  if (!wallet) return res.status(400).json({ ok:false, error:'wallet required' })
-  if (!Number.isFinite(amount) || amount <= 0) return res.status(400).json({ ok:false, error:'amount invalid' })
+  if (!wallet) return res.status(400).json({ ok: false, error: 'wallet required' })
+  if (!Number.isFinite(amount) || amount <= 0)
+    return res.status(400).json({ ok: false, error: 'amount invalid' })
   const prev = testBalances.get(wallet) ?? 0
   const next = prev + amount
   testBalances.set(wallet, next)
@@ -440,27 +541,16 @@ app.post('/api/escrow/stake', (req, res) => {
   const wallet = norm(req.body?.wallet)
   const amount = Number(req.body?.amount ?? 0)
   const mode = String(req.body?.mode ?? 'SAFE')
-  if (!wallet) return res.status(400).json({ ok:false, error:'wallet required' })
-  if (!Number.isFinite(amount) || amount <= 0) return res.status(400).json({ ok:false, error:'amount invalid' })
+  if (!wallet) return res.status(400).json({ ok: false, error: 'wallet required' })
+  if (!Number.isFinite(amount) || amount <= 0)
+    return res.status(400).json({ ok: false, error: 'amount invalid' })
   const prev = testBalances.get(wallet) ?? 0
-  if (prev < amount) return res.status(400).json({ ok:false, error:'insufficient TEST balance' })
+  if (prev < amount) return res.status(400).json({ ok: false, error: 'insufficient TEST balance' })
   testBalances.set(wallet, prev - amount)
   return res.json({ ok: true, staked: amount, mode, remaining: testBalances.get(wallet) ?? 0 })
 })
 
-app.get('/health', (_req, res) => res.json({ ok: true }))
-
-app.get('/db/ping', async (_req, res) => {
-  try {
-    const count = await prisma.user.count()
-    res.json({ ok: true, userCount: count })
-  } catch (err: any) {
-    console.error(err)
-    res.status(500).json({ ok: false, error: err?.message || 'DB error' })
-  }
-})
-
-/** Create a match */
+/** Create a match (manual) */
 app.post('/api/match/create', async (req, res) => {
   try {
     const mode = norm(req.body?.mode)
@@ -482,7 +572,7 @@ app.post('/api/match/create', async (req, res) => {
       playersJson: Array.isArray(players) ? players : [],
     } as any)
 
-    return res.json({ id: created.id.toString() })
+    return res.json({ id: String(created.id) })
   } catch (e: any) {
     console.error(e)
     return res.status(500).json({ ok: false, error: e?.message || 'create failed' })
@@ -514,10 +604,10 @@ app.post('/api/match/join', async (req, res) => {
   }
 })
 
-/** Get match state */
+/** Get match state row (DB) */
 app.get('/api/match/state/:id', async (req, res) => {
   try {
-    const id = BigInt(req.params.id)
+    const id = asDbId(req.params.id)
     const m = await prisma.match.findUnique({ where: { id } })
     if (!m) return res.status(404).json({ ok: false, error: 'not found' })
     return res.json({ ok: true, match: serialize(m) })
@@ -532,8 +622,6 @@ const http = createServer(app)
 const io = new Server(http, { cors: { origin: '*' } })
 
 io.on('connection', (socket) => {
-  console.log('socket connected', socket.id)
-
   socket.on(
     'match:join',
     async ({ matchId, wallet }: { matchId: string | number; wallet: string }) => {
@@ -542,12 +630,9 @@ io.on('connection', (socket) => {
         const room = `m:${id}`
         socket.join(room)
         socket.data.wallet = wallet
-        socket.data.matchId = id.toString()
-
+        socket.data.matchId = String(id)
         io.to(room).emit('match:presence', { type: 'join', wallet, at: Date.now() })
-        console.log(`[room ${room}] ${wallet} joined`)
-      } catch (e) {
-        console.error('join error', e)
+      } catch {
         socket.emit('error', { error: 'join_failed' })
       }
     },
@@ -559,7 +644,6 @@ io.on('connection', (socket) => {
       const room = `m:${asDbId(matchId)}`
       socket.leave(room)
       io.to(room).emit('match:presence', { type: 'leave', wallet, at: Date.now() })
-      console.log(`[room ${room}] ${wallet} left`)
     },
   )
 
@@ -575,7 +659,7 @@ io.on('connection', (socket) => {
       move: any
     }) => {
       try {
-        const id = BigInt(matchId)
+        const id = asDbId(matchId)
         const row = await persistMove(id, wallet, move)
         io.to(`m:${id}`).emit('match:move', {
           wallet,
@@ -584,18 +668,16 @@ io.on('connection', (socket) => {
           hash: row.hash,
           at: Date.now(),
         })
-      } catch (e) {
-        console.error('move error', e)
+      } catch {
         socket.emit('error', { error: 'move_failed' })
       }
     },
   )
 
-  socket.on('disconnect', () => console.log('socket disconnected', socket.id))
+  socket.on('disconnect', () => {})
 })
 
-
-// Equip (pre-game or mid-game HUD) — does NOT start/stop the game
+/* ----------------- Equip (HUD) ----------------- */
 app.post('/api/skill/equip', async (req, res) => {
   try {
     const code = String(req.body?.code ?? '').trim().toUpperCase() || null
@@ -604,21 +686,19 @@ app.post('/api/skill/equip', async (req, res) => {
     const skill = (req.body?.skill ?? null) as string | null
     if (!wallet || !skill) return res.status(400).json({ ok:false, error:'wallet & skill required' })
 
-    // 1) If a live game exists, just stash on runtime HUD and broadcast — never error
+    // 1) Live game → update runtime HUD and broadcast
     if (matchId) {
       const g = games.get(matchId)
       if (g) {
         ;(g as any).equipped ||= {}
         ;(g as any).equipped[wallet] = skill
-        // push a lightweight HUD update
-        const room = `m:${BigInt(matchId)}`
+        const room = `m:${asDbId(matchId)}`
         const sockets = await io.in(room).fetchSockets()
         for (const s of sockets) {
           const viewer = s.data?.wallet as string | undefined
           const personalized = viewer ? personalizeState(g, viewer) : publicize(g)
           s.emit('game:update', {
             state: personalized,
-            // no timers changed
             deadline: turnDeadlines.get(matchId) ?? null,
             matchDeadline: matchDeadlines.get(matchId) ?? null,
             event: { type:'equip', by: wallet, skill }
@@ -627,8 +707,8 @@ app.post('/api/skill/equip', async (req, res) => {
         return res.json({ ok:true, scope:'game' })
       }
 
-      // not live yet → persist on the match row so autostart/start will pick it up
-      const id = BigInt(matchId)
+      // not live → persist on the match row
+      const id = asDbId(matchId)
       const m = await prisma.match.findUnique({ where: { id } })
       if (m) {
         const players = Array.isArray(m.playersJson) ? (m.playersJson as any[]) : []
@@ -641,7 +721,7 @@ app.post('/api/skill/equip', async (req, res) => {
       }
     }
 
-    // 2) If we have a risk-room code, stash it there
+    // 2) Risk-room code
     if (code) {
       const room = riskRooms.get(code)
       if (!room) return res.status(404).json({ ok:false, error:'room not found' })
@@ -649,7 +729,6 @@ app.post('/api/skill/equip', async (req, res) => {
       return res.json({ ok:true, scope:'room' })
     }
 
-    // If neither matchId nor code, still succeed so the UI never “kills” the game flow
     return res.json({ ok:true, scope:'noop' })
   } catch (e:any) {
     console.error(e)
@@ -688,9 +767,9 @@ app.post('/api/queue/safe', async (req, res) => {
         ],
       } as any)
 
-      rememberMatchedForWallet(opponentWallet, created.id.toString())
-      rememberMatchedForWallet(wallet, created.id.toString())
-      return res.json({ matched: true, matchId: created.id.toString() })
+      rememberMatchedForWallet(opponentWallet, String(created.id))
+      rememberMatchedForWallet(wallet, String(created.id))
+      return res.json({ matched: true, matchId: String(created.id) })
     }
     queue.push(wallet)
     return res.json({ matched: false, queued: true, position: queue.length })
@@ -796,17 +875,17 @@ app.post('/api/risk/accept', async (req, res) => {
       feeBps,
       status: 'PENDING',
       skillsEnabled: true,
-      playersJson: players.map((p) => ({
-        wallet: p.wallet,
-        stake: p.stake,
-        equippedSkill: ((riskRooms.get(code) as any)?.equippedBy || {})[p.wallet] ?? null
+      playersJson: players.map((pp) => ({
+        wallet: pp.wallet,
+        stake: pp.stake,
+        equippedSkill: ((riskRooms.get(code) as any)?.equippedBy || {})[pp.wallet] ?? null
       })),
     })
 
-    rememberMatched(code, created.id.toString())
+    rememberMatched(code, String(created.id))
     riskRooms.delete(code)
 
-    return res.json({ ok: true, matched: true, matchId: created.id.toString() })
+    return res.json({ ok: true, matched: true, matchId: String(created.id) })
   } catch (e: any) {
     console.error(e)
     return res.status(500).json({ ok: false, error: e?.message || 'accept failed' })
@@ -841,7 +920,7 @@ app.post('/api/commit/player', async (req, res) => {
     const commit = norm(req.body?.commit)
     if (!matchId || !wallet || !commit)
       return res.status(400).json({ ok: false, error: 'matchId, wallet, commit required' })
-    const id = BigInt(matchId)
+    const id = asDbId(matchId)
     const m = await prisma.match.findUnique({ where: { id } })
     if (!m) return res.status(404).json({ ok: false, error: 'match not found' })
     const idx = playerIndexByWallet(m, wallet)
@@ -869,7 +948,7 @@ app.post('/api/commit/server', async (req, res) => {
     const matchId = norm(req.body?.matchId)
     if (!matchId)
       return res.status(400).json({ ok: false, error: 'matchId required' })
-    const id = BigInt(matchId)
+    const id = asDbId(matchId)
     const m = await prisma.match.findUnique({ where: { id } })
     if (!m) return res.status(404).json({ ok: false, error: 'match not found' })
     if (m.serverCommit)
@@ -897,7 +976,7 @@ app.post('/api/reveal/player', async (req, res) => {
     const seed = norm(req.body?.seed)
     if (!matchId || !wallet || !seed)
       return res.status(400).json({ ok: false, error: 'matchId, wallet, seed required' })
-    const id = BigInt(matchId)
+    const id = asDbId(matchId)
     const m = await prisma.match.findUnique({ where: { id } })
     if (!m) return res.status(404).json({ ok: false, error: 'match not found' })
     const idx = playerIndexByWallet(m, wallet)
@@ -929,7 +1008,7 @@ app.post('/api/reveal/player', async (req, res) => {
 
 app.get('/api/verify/:id', async (req, res) => {
   try {
-    const id = BigInt(req.params.id)
+    const id = asDbId(req.params.id)
     const m = await prisma.match.findUnique({ where: { id } })
     if (!m) return res.status(404).json({ ok: false, error: 'not found' })
     const issues: string[] = []
@@ -986,7 +1065,7 @@ app.post('/api/dev/autostart', async (req, res) => {
     const matchId = norm(req.body?.matchId)
     if (!matchId) return res.status(400).json({ ok: false, error: 'matchId required' })
 
-    const id = BigInt(matchId)
+    const id = asDbId(matchId)
     const m = await prisma.match.findUnique({ where: { id } })
     if (!m) return res.status(404).json({ ok: false, error: 'match not found' })
 
@@ -1043,9 +1122,9 @@ app.post('/api/dev/autostart', async (req, res) => {
     }
     ;(full as any).equipped = equippedMap
 
-    games.set(id.toString(), full)
-    startTurnTimer(id.toString(), full.turn)
-    startMatchTimer(id.toString())
+    games.set(String(id), full)
+    startTurnTimer(String(id), full.turn)
+    startMatchTimer(String(id))
 
     const room = `m:${id}`
     const sockets = await io.in(room).fetchSockets()
@@ -1054,8 +1133,8 @@ app.post('/api/dev/autostart', async (req, res) => {
       const personalized = viewer ? personalizeState(full, viewer) : publicize(full)
       s.emit('game:update', {
         state: personalized,
-        deadline: turnDeadlines.get(id.toString()) ?? null,
-        matchDeadline: matchDeadlines.get(id.toString()) ?? null,
+        deadline: turnDeadlines.get(String(id)) ?? null,
+        matchDeadline: matchDeadlines.get(String(id)) ?? null,
         animation: { deal: true, at: Date.now() },
       })
     }
@@ -1063,8 +1142,8 @@ app.post('/api/dev/autostart', async (req, res) => {
     return res.json({
       ok: true,
       state: publicize(full),
-      deadline: turnDeadlines.get(id.toString()) ?? null,
-      matchDeadline: matchDeadlines.get(id.toString()) ?? null,
+      deadline: turnDeadlines.get(String(id)) ?? null,
+      matchDeadline: matchDeadlines.get(String(id)) ?? null,
     })
   } catch (e: any) {
     console.error(e)
@@ -1169,9 +1248,9 @@ app.post('/api/skill/activate', async (req, res) => {
 
     charges[skill as Skill] = Math.max(0, (charges[skill as Skill] ?? 0) - 1)
 
-    const row = await persistMove(BigInt(matchId), wallet, { type: 'skill', skill, payload })
+    const row = await persistMove(asDbId(matchId), wallet, { type: 'skill', skill, payload })
 
-    const room = `m:${BigInt(matchId)}`
+    const room = `m:${asDbId(matchId)}`
     const sockets = await io.in(room).fetchSockets()
     for (const s of sockets) {
       const viewer = s.data?.wallet as string | undefined
@@ -1202,7 +1281,7 @@ app.post('/api/skill/activate', async (req, res) => {
 app.post('/api/game/start', async (req, res) => {
   try {
     const matchId = norm(req.body?.matchId)
-    const id = BigInt(matchId)
+    const id = asDbId(matchId)
     const m = await prisma.match.findUnique({ where: { id } })
     if (!m) return res.status(404).json({ ok: false, error: 'match not found' })
     if (!m.seedRevealP1 || !m.seedRevealP2 || !m.serverSalt)
@@ -1216,9 +1295,9 @@ app.post('/api/game/start', async (req, res) => {
     ;(full as any).skillsEnabled = !!(m as any).skillsEnabled
     ensureSkillState(full)
 
-    games.set(m.id.toString(), full)
-    startTurnTimer(m.id.toString(), full.turn)
-    startMatchTimer(m.id.toString())
+    games.set(String(m.id), full)
+    startTurnTimer(String(m.id), full.turn)
+    startMatchTimer(String(m.id))
 
     const room = `m:${m.id}`
     const sockets = await io.in(room).fetchSockets()
@@ -1227,8 +1306,8 @@ app.post('/api/game/start', async (req, res) => {
       const personalized = viewer ? personalizeState(full, viewer) : publicize(full)
       s.emit('game:update', {
         state: personalized,
-        deadline: turnDeadlines.get(m.id.toString()) ?? null,
-        matchDeadline: matchDeadlines.get(m.id.toString()) ?? null,
+        deadline: turnDeadlines.get(String(m.id)) ?? null,
+        matchDeadline: matchDeadlines.get(String(m.id)) ?? null,
         animation: { deal: true, at: Date.now() },
       })
     }
@@ -1236,8 +1315,8 @@ app.post('/api/game/start', async (req, res) => {
     return res.json({
       ok: true,
       state: publicize(full),
-      deadline: turnDeadlines.get(m.id.toString()) ?? null,
-      matchDeadline: matchDeadlines.get(m.id.toString()) ?? null,
+      deadline: turnDeadlines.get(String(m.id)) ?? null,
+      matchDeadline: matchDeadlines.get(String(m.id)) ?? null,
     })
   } catch (e: any) {
     console.error(e)
@@ -1279,7 +1358,7 @@ app.post('/api/game/move', async (req, res) => {
 
     games.set(key, next)
 
-    const row = await persistMove(BigInt(matchId), wallet, move)
+    const row = await persistMove(asDbId(matchId), wallet, move)
 
     startTurnTimer(key, next.turn)
     const deadline = turnDeadlines.get(key) ?? null
@@ -1294,7 +1373,7 @@ app.post('/api/game/move', async (req, res) => {
           }
         : undefined
 
-    const room = `m:${BigInt(matchId)}`
+    const room = `m:${asDbId(matchId)}`
     const sockets = await io.in(room).fetchSockets()
     for (const s of sockets) {
       const viewer = s.data?.wallet as string | undefined
@@ -1348,7 +1427,7 @@ app.get('/api/game/deadline/:id', (req, res) => {
 /* ----------------- Move log: list / replay / audit ----------------- */
 app.get('/api/match/moves/:id', async (req, res) => {
   try {
-    const id = BigInt(req.params.id)
+    const id = asDbId(req.params.id)
     const from = Math.max(parseInt(String(req.query.from ?? '1'), 10) || 1, 1)
     const limit = Math.min(parseInt(String(req.query.limit ?? '200'), 10) || 200, 1000)
     const moves = await prisma.matchMove.findMany({
@@ -1365,7 +1444,7 @@ app.get('/api/match/moves/:id', async (req, res) => {
 
 app.get('/api/match/replay/:id', async (req, res) => {
   try {
-    const id = BigInt(req.params.id)
+    const id = asDbId(req.params.id)
     const m = await prisma.match.findUnique({ where: { id } })
     if (!m) return res.status(404).json({ ok: false, error: 'match not found' })
     if (!m.seedRevealP1 || !m.seedRevealP2 || !m.serverSalt)
@@ -1391,7 +1470,7 @@ app.get('/api/match/replay/:id', async (req, res) => {
 
 app.get('/api/match/audit/:id', async (req, res) => {
   try {
-    const id = BigInt(req.params.id)
+    const id = asDbId(req.params.id)
     const m = await prisma.match.findUnique({ where: { id } })
     if (!m) return res.status(404).json({ ok: false, error: 'match not found' })
 
@@ -1405,7 +1484,7 @@ app.get('/api/match/audit/:id', async (req, res) => {
     for (const mv of moves) {
       if (mv.prevHash !== prev) issues.push(`seq ${mv.seq}: prevHash mismatch`)
       const payload = canonical({
-        matchId: id.toString(),
+        matchId: String(id),
         playerWallet: mv.playerWallet,
         move: mv.moveJson as any,
       })

@@ -1,6 +1,6 @@
 "use client";
 
-import { API } from "@/lib/api";
+import { get, post } from "@/lib/api";
 import { getWallet } from "@/lib/wallet";
 import { useParams, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
@@ -22,7 +22,7 @@ export default function RoomPage() {
   async function accept() {
     setMsg("Accepting…");
     try {
-      const { data } = await API.post("/api/risk/accept", { code, wallet: getWallet() });
+      const { data } = await post("/api/risk/accept", { code, wallet: getWallet() });
       if (data.matched) {
         router.push(`/match/${data.matchId}`);
       } else {
@@ -38,7 +38,7 @@ export default function RoomPage() {
   async function decline() {
     setMsg("Closing…");
     try {
-      await API.post("/api/risk/decline", { code });
+      await post("/api/risk/decline", { code });
       router.push("/lobby?tab=risk");
     } catch (e: any) {
       setMsg(e?.response?.data?.error || "decline failed");

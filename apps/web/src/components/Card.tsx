@@ -1,57 +1,79 @@
-'use client'
-import { motion } from 'framer-motion'
-import Image from 'next/image'
+'use client';
 
-/** Normalize various engine spellings/cases to our SVG filenames */
-function normShape(s: string | undefined) {
-  const x = String(s || '').toLowerCase()
-  if (x === 'whot' || x === 'star' || x === '⭐' || x === '★') return 'star'
-  if (x === 'circle' || x === 'c' || x === '●') return 'circle'
-  if (x === 'triangle' || x === 't' || x === '▲') return 'triangle'
-  if (x === 'square' || x === 's' || x === '■') return 'square'
-  if (x === 'plus' || x === 'cross' || x === 'a' || x === '+' || x === '✚') return 'plus'
-  return x
-}
+import React from 'react';
 
 type Props = {
-  shape: string;          // we’ll normalize internally
-  value: number | string; // tolerate either
+  shape: string;
+  value: string | number;
   disabled?: boolean;
   highlight?: boolean;
   onPlay?: () => void;
-  className?: string;
 };
 
-export default function Card({ shape, value, disabled, highlight, onPlay, className }: Props) {
-  const s = normShape(shape)
+function normShape(s: string) {
+  const x = String(s || '').toLowerCase();
+  if (['whot','star','★','⭐','w'].includes(x)) return 'star';
+  if (['c','circle','●'].includes(x)) return 'circle';
+  if (['s','square','■'].includes(x)) return 'square';
+  if (['t','triangle','▲'].includes(x)) return 'triangle';
+  if (['a','cross','+','plus','✚'].includes(x)) return 'plus';
+  return x;
+}
+
+function symbol(shape: string) {
+  switch (normShape(shape)) {
+    case 'star': return '★';
+    case 'circle': return '●';
+    case 'square': return '■';
+    case 'triangle': return '▲';
+    case 'plus': return '✚';
+    default: return '?';
+  }
+}
+
+const SHAPE_THEME: Record<string, { from: string; to: string; ring: string }> = {
+  star:     { from: 'from-amber-400',  to: 'to-orange-600',  ring: 'ring-amber-300'  },
+  circle:   { from: 'from-cyan-400',   to: 'to-sky-600',     ring: 'ring-cyan-300'   },
+  square:   { from: 'from-emerald-400',to: 'to-teal-700',    ring: 'ring-emerald-300'},
+  triangle: { from: 'from-violet-400', to: 'to-indigo-700',  ring: 'ring-violet-300' },
+  plus:     { from: 'from-rose-400',   to: 'to-pink-700',    ring: 'ring-rose-300'   },
+};
+
+export default function Card({ shape, value, disabled, highlight, onPlay }: Props) {
+  const sh = normShape(shape);
+  const theme = SHAPE_THEME[sh] ?? { from: 'from-slate-500', to: 'to-slate-800', ring: 'ring-slate-300' };
+
   return (
-    <motion.button
-      disabled={disabled}
+    <button
+      type="button"
       onClick={onPlay}
-      whileHover={!disabled ? { y: -6 } : {}}
-      whileTap={!disabled ? { scale: 0.98 } : {}}
-      className={`relative select-none rounded-2xl overflow-hidden shadow-lg ring-1 ring-white/10 
-        ${disabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'} ${className ?? ''}`}
-      style={{ width: 88, height: 124 }}
-      aria-label={`${s} ${value}`}
-      title={`${s} ${value}`}
+      disabled={disabled}
+      className={[
+        'relative w-[88px] h-[124px] rounded-2xl shadow ring-1',
+        theme.ring,
+        'bg-gradient-to-br', theme.from, theme.to,
+        'text-white select-none',
+        'transition-transform duration-150',
+        highlight ? 'outline outline-2 outline-yellow-300/70' : '',
+        disabled ? 'opacity-60 cursor-not-allowed' : 'hover:-translate-y-0.5 active:translate-y-0'
+      ].join(' ')}
+      aria-label={`${value} ${sh}`}
+      title={`${value} ${sh}`}
     >
-      <Image
-        src={`/cards/${s}.svg`}
-        alt={`${s} ${value}`}
-        fill
-        sizes="88px"
-        priority={false}
-        className="object-cover"
-      />
-      {/* value badge */}
-      <div className="absolute top-1 left-1 px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-black/60 text-white">
-        {value}
+      {/* value top-left */}
+      <div className="absolute top-2 left-2 text-sm font-semibold drop-shadow">
+        {String(value)}
       </div>
-      {/* playable highlight */}
-      {highlight && (
-        <span className="absolute inset-0 ring-2 ring-emerald-400 rounded-2xl pointer-events-none" />
-      )}
-    </motion.button>
-  )
+
+      {/* shape symbol center */}
+      <div className="w-full h-full grid place-items-center text-3xl opacity-90">
+        {symbol(sh)}
+      </div>
+
+      {/* value bottom-right */}
+      <div className="absolute bottom-2 right-2 text-sm font-semibold opacity-90 drop-shadow">
+        {String(value)}
+      </div>
+    </button>
+  );
 }

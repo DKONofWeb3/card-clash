@@ -1,20 +1,26 @@
-import Board from '@/components/Board'
+import GameBoard from '@/components/GameBoard';
 
-// This is a Server Component page (Next 13+)
-export default function MatchPage({
+type Params = { id: string };
+type Search = Record<string, string | string[] | undefined>;
+
+export default async function MatchPage({
   params,
   searchParams,
 }: {
-  params: { id: string }
-  searchParams: Record<string, string | string[] | undefined>
+  params: Promise<Params>;
+  searchParams: Promise<Search>;
 }) {
-  const id = String(params.id)
-  const wallet =
-    typeof searchParams?.wallet === 'string'
-      ? searchParams.wallet
-      : typeof searchParams?.w === 'string'
-      ? searchParams.w
-      : '' // fallback to empty string (Board handles it)
+  const { id } = await params;
+  const _search = await searchParams;
 
-  return <Board matchId={id} wallet={wallet} />
+  // Render your previous content here (unchanged),
+  // just use `id` as you did before.
+  return (
+    <main className="min-h-[100dvh] text-white">
+      <div className="mx-auto max-w-3xl p-6">
+        <h1 className="text-2xl font-bold tracking-wide">Match</h1>
+        <p className="mt-2 opacity-80">Match ID: {id}</p>
+      </div>
+    </main>
+  );
 }

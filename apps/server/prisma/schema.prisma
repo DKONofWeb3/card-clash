@@ -32,14 +32,14 @@ model Match {
 }
 
 model MatchMove {
-  id           Int      @id @default(autoincrement())      // Int + autoincrement
-  createdAt    DateTime @default(now())
-  matchId      Int
+  id          Int      @id @default(autoincrement())  // or BigInt with autoincrement()
+  matchId     Int
   playerWallet String
-  moveJson     Json
-  seq          Int
-  prevHash     String?
-  hash         String
+  moveJson    Json
+  seq         Int
+  prevHash    String?
+  hash        String
+  createdAt   DateTime @default(now())
 
   match        Match    @relation(fields: [matchId], references: [id], onDelete: Cascade)
 }

@@ -10,4 +10,4 @@ export const getWalletClient = async () => {
   return createWalletClient({ chain: base, transport: custom(window.ethereum) })
 }
 
-export const escrowAbi = PotEscrowAbi as const
+export const escrowAbi = PotEscrowAbi as any

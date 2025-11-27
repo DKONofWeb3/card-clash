@@ -1,0 +1,269 @@
+'use client'
+
+import { useEffect, useState } from 'react'
+import {
+  useAccount,
+  useBalance,
+  useConnect,
+  useDisconnect,
+  useSwitchChain,
+} from 'wagmi'
+import { CHAIN, TREASURY_ADDR, USDC_ADDR } from '@/lib/wagmi'
+import { base } from 'wagmi/chains'
+import {
+  createWalletClient,
+  custom,
+  parseEther,
+  parseUnits,
+} from 'viem'
+
+import { post } from '@/lib/api'
+
+type TokenKind = 'USDC' | 'ETH'
+
+export default function ConnectAndStake({
+  defaultAmount = '1.00',
+  onStaked,
+  mode = 'SAFE',
+}: {
+  defaultAmount?: string
+  onStaked?: (args: { txHash: `0x${string}`; token: TokenKind; amount: string }) => void
+  mode?: 'SAFE' | 'RISK'
+}) {
+  const { connectors, connect, isPending: connecting } = useConnect()
+  const { disconnect } = useDisconnect()
+  const { address, isConnected } = useAccount()
+  const { switchChain, isPending: switching } = useSwitchChain()
+
+  const [token, setToken] = useState<TokenKind>('USDC')
+  const [amount, setAmount] = useState(defaultAmount)
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState('')
+const erc20ABI = [
+  {
+    name: "transfer",
+    type: "function",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "to", type: "address" },
+      { name: "amount", type: "uint256" },
+    ],
+    outputs: [{ name: "", type: "bool" }],
+  },
+] as const
+
+  const needSwitch = isConnected && !!address && typeof window !== 'undefined' && (window as any).ethereum
+    ? ((window as any).ethereum.chainId && Number((window as any).ethereum.chainId) !== base.id)
+    : false
+
+  const { data: ethBal } = useBalance({
+    address,
+    chainId: base.id,
+    enabled: !!address,
+  })
+
+  useEffect(() => {
+    if (msg) {
+      const t = setTimeout(() => setMsg(''), 4000)
+      return () => clearTimeout(t)
+    }
+  }, [msg])
+
+  async function ensureBase() {
+    if (!needSwitch) return
+    try {
+      await switchChain?.({ chainId: base.id })
+    } catch (e) {
+      // ignore
+    }
+  }
+
+  async function stakeNow() {
+    if (!isConnected || !address) {
+      setMsg('Connect wallet first')
+      return
+    }
+    if (!amount || Number(amount) <= 0) {
+      setMsg('Enter a valid amount')
+      return
+    }
+    if (needSwitch) {
+      await ensureBase()
+      return
+    }
+
+    setBusy(true)
+    try {
+      // find active connector and provider if available
+      const active = connectors.find((c) => c.id === 'coinbaseWallet') || connectors[0]
+      let provider: any = undefined
+      try {
+        // many connectors offer getProvider()
+        if (active && typeof (active as any).getProvider === 'function') {
+          provider = await (active as any).getProvider()
+        }
+      } catch (e) {
+        provider = undefined
+      }
+
+      // fallback to window.ethereum
+      if (!provider && typeof window !== 'undefined') {
+        provider = (window as any).ethereum ?? undefined
+      }
+
+      if (!provider) {
+        throw new Error('No provider found (connect a wallet in the browser)')
+      }
+
+      // create a viem wallet client backed by the injected provider
+      const walletClient = createWalletClient({
+        chain: base,
+        transport: custom(provider),
+      })
+
+      let txHash: `0x${string}`
+
+      if (token === 'ETH') {
+        // send native
+        const value = parseEther(amount) // bigint
+        const sent: any = await walletClient.sendTransaction({
+          account: address as `0x${string}`,
+          to: TREASURY_ADDR as `0x${string}`,
+          value,
+        })
+        // depending on the provider, sendTransaction may return a hash or a tx object
+        txHash = (sent && (sent.hash ?? sent)) as `0x${string}`
+      } else {
+        // USDC (6 decimals)
+        // produce a BigInt scaled to 6 decimals
+        const scale = 10n ** 6n
+        const [a, b = ''] = amount.split('.')
+        const raw =
+          BigInt(a || '0') * scale +
+          BigInt((b || '').padEnd(6, '0').slice(0, 6) || '0')
+
+        const w = await walletClient.writeContract({
+          account: address as `0x${string}`,
+          abi: erc20ABI,
+          address: USDC_ADDR as `0x${string}`,
+          functionName: 'transfer',
+          args: [TREASURY_ADDR as `0x${string}`, raw],
+        })
+        // writeContract may return a hash or an object; try to extract
+        txHash = (w && (w.transactionHash ?? w.hash ?? w)) as `0x${string}`
+      }
+
+      setMsg('Stake sent. Notifying server…')
+      await post('/api/escrow/stake', {
+        wallet: address,
+        amount,
+        mode,
+        token,
+        txHash,
+        to: token === 'ETH' ? TREASURY_ADDR : USDC_ADDR,
+      })
+
+      setMsg('Staked ✅')
+      onStaked?.({ txHash, token, amount })
+    } catch (e: any) {
+      const pretty = e?.shortMessage ?? e?.message ?? String(e)
+      setMsg(pretty || 'Stake failed')
+      console.error('stakeNow error', e)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="rounded-2xl border border-white/10 bg-white/5 p-4">
+      {!isConnected ? (
+        <div className="grid gap-2">
+          {connectors.map((c) => (
+            <button
+              key={c.id}
+              onClick={() => connect({ connector: c, chainId: base.id })}
+              disabled={connecting}
+              className="px-4 py-2 rounded-xl bg-emerald-500/20 ring-1 ring-emerald-400/40"
+            >
+              Connect with {c.name}
+            </button>
+          ))}
+        </div>
+      ) : (
+        <>
+          <div className="flex items-center justify-between mb-3">
+            <div className="text-sm opacity-80">
+              Connected:{' '}
+              <span className="font-semibold">
+                {address!.slice(0, 6)}…{address!.slice(-4)}
+              </span>
+              {ethBal && (
+                <span className="ml-2 opacity-70">
+                  • {Number(ethBal.formatted).toFixed(4)} ETH
+                </span>
+              )}
+            </div>
+            <button
+              onClick={() => disconnect()}
+              className="text-xs px-3 py-1.5 rounded-xl bg-white/10"
+            >
+              Disconnect
+            </button>
+          </div>
+
+          {needSwitch && (
+            <div className="mb-3 p-2 text-xs rounded-lg bg-amber-500/20 border border-amber-500/40">
+              You’re on the wrong network.{' '}
+              <button
+                className="underline"
+                onClick={ensureBase}
+                disabled={switching}
+              >
+                Switch to Base
+              </button>
+            </div>
+          )}
+
+          <div className="grid gap-3">
+            <label className="text-sm opacity-80">Stake token</label>
+            <div className="flex gap-2">
+              {(['USDC', 'ETH'] as TokenKind[]).map((k) => (
+                <button
+                  key={k}
+                  onClick={() => setToken(k)}
+                  className={`px-3 py-1.5 rounded-xl border ${
+                    token === k
+                      ? 'bg-emerald-500/20 border-emerald-400/40'
+                      : 'bg-white/5 border-white/10'
+                  }`}
+                >
+                  {k}
+                </button>
+              ))}
+            </div>
+
+            <label className="text-sm opacity-80">Amount</label>
+            <input
+              value={amount}
+              onChange={(e) => setAmount(e.target.value)}
+              inputMode="decimal"
+              className="bg-white/5 rounded-xl px-3 py-2 border border-white/10"
+              placeholder={token === 'USDC' ? 'e.g. 5.00' : 'e.g. 0.01'}
+            />
+
+            <button
+              onClick={stakeNow}
+              disabled={busy || needSwitch}
+              className="mt-2 px-4 py-2 rounded-xl bg-emerald-500/20 ring-1 ring-emerald-400/40 disabled:opacity-50"
+            >
+              {busy ? 'Processing…' : `Stake ${amount} ${token}`}
+            </button>
+
+            {msg && <div className="text-xs opacity-80 mt-1">{msg}</div>}
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
+

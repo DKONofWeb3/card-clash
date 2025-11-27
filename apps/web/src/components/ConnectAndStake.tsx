@@ -1,217 +1,120 @@
-// apps/web/src/components/ConnectAndStake.tsx
 'use client'
 
-import { useEffect, useState } from 'react'
-import {
-  useAccount,
-  useBalance,
-  useConnect,
-  useDisconnect,
-  useSwitchChain,
-  useChains,
-} from 'wagmi'
-import { CHAIN, TREASURY_ADDR, USDC_ADDR } from '@/lib/wagmi'
-import { base } from 'wagmi/chains'
-import {
-  createWalletClient,
-  custom,
-  erc20Abi,
-  parseEther,
-} from 'viem'
-import { post } from '@/lib/api'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { useRouter, useSearchParams } from 'next/navigation'
 
-type TokenKind = 'USDC' | 'ETH'
+const API_BASE = process.env.NEXT_PUBLIC_API_BASE || ''
+
+type Mode = 'SAFE' | 'RISK' | 'FREE'
+
+// stable guest id per browser
+function getGuestId() {
+  if (typeof window === 'undefined') return `guest-${Math.random().toString(36).slice(2,8)}`
+  const k = 'cc_guest_id'
+  let v = localStorage.getItem(k)
+  if (!v) {
+    v = `guest-${Math.random().toString(36).slice(2,8)}`
+    localStorage.setItem(k, v)
+  }
+  return v
+}
 
 export default function ConnectAndStake({
-  defaultAmount = '1.00',
-  onStaked,
+  defaultAmount = '5.00',
   mode = 'SAFE',
 }: {
   defaultAmount?: string
-  onStaked?: (args: { txHash: `0x${string}`; token: TokenKind; amount: string }) => void
-  mode?: 'SAFE' | 'RISK'
+  mode?: Mode
 }) {
-  const { connectors, connect, isPending: connecting } = useConnect()
-  const { disconnect } = useDisconnect()
-  const { address, isConnected, chainId } = useAccount()
-  const { switchChain, isPending: switching } = useSwitchChain()
-  const { chains } = useChains()
-
-  const [token, setToken] = useState<TokenKind>('USDC')
+  const router = useRouter()
+  const qs = useSearchParams()
   const [amount, setAmount] = useState(defaultAmount)
   const [busy, setBusy] = useState(false)
-  const [msg, setMsg] = useState('')
+  const [msg, setMsg] = useState<string | null>(null)
+  const [waiting, setWaiting] = useState(false)
+  const myId = useMemo(getGuestId, [])
+  const pollRef = useRef<NodeJS.Timeout | null>(null)
 
-  const needSwitch = isConnected && chainId !== base.id
-  const { data: ethBal } = useBalance({
-    address,
-    chainId: base.id,
-    query: { enabled: !!address },
-  })
+  useEffect(() => () => { if (pollRef.current) clearInterval(pollRef.current) }, [])
 
-  useEffect(() => {
-    if (msg) {
-      const t = setTimeout(() => setMsg(''), 4000)
-      return () => clearTimeout(t)
-    }
-  }, [msg])
-
-  async function ensureBase() {
-    if (!needSwitch) return
-    switchChain({ chainId: base.id })
-  }
-
-  async function stakeNow() {
-    if (!isConnected || !address) return
-    if (!amount || Number(amount) <= 0) {
-      setMsg('Enter a valid amount')
-      return
-    }
-    if (needSwitch) {
-      await ensureBase()
-      return
-    }
-
+  async function queueNow() {
+    setMsg(null)
+    if (!amount && mode !== 'FREE') return setMsg('Enter an amount')
     setBusy(true)
+
     try {
-      // prefer active connector’s provider
-      const active = connectors.find((c) => c.id === 'coinbaseWallet') || connectors[0]
-      // @ts-ignore
-      const provider = await active?.getProvider?.()
-      const client = createWalletClient({
-        account: address as `0x${string}`,
-        chain: base,
-        transport: custom(provider),
+      const r = await fetch(`${API_BASE}/api/queue`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode, amount, wallet: myId }),
       })
-
-      let txHash: `0x${string}`
-
-      if (token === 'ETH') {
-        const value = parseEther(amount)
-        txHash = await client.sendTransaction({ to: TREASURY_ADDR, value })
-      } else {
-        // USDC (6 decimals)
-        const scale = 10n ** 6n
-        const [a, b = ''] = amount.split('.')
-        const raw =
-          BigInt(a || '0') * scale +
-          BigInt(b.padEnd(6, '0').slice(0, 6) || '0')
-        txHash = await client.writeContract({
-          abi: erc20Abi,
-          address: USDC_ADDR,
-          functionName: 'transfer',
-          args: [TREASURY_ADDR, raw],
-        })
+      const j = await r.json()
+      if (!j.ok && j.matched === undefined && !j.matchId && !j.queued) {
+        throw new Error(j.error || 'queue failed')
       }
 
-      setMsg('Stake sent. Notifying server…')
-      await post('/api/escrow/stake', {
-        wallet: address,
-        amount,
-        mode,
-        token,
-        txHash,
-        to: token === 'ETH' ? TREASURY_ADDR : USDC_ADDR,
-      })
+      if (j.matched && j.matchId) {
+        // go straight to game
+        router.push(`/game/${j.matchId}?wallet=${encodeURIComponent(myId)}`)
+        return
+      }
 
-      setMsg('Staked ✅')
-      onStaked?.({ txHash, token, amount })
+      // queued → start polling
+      setWaiting(true)
+      pollRef.current = setInterval(async () => {
+        try {
+          const rs = await fetch(`${API_BASE}/api/queue/status/${encodeURIComponent(myId)}`)
+          const s = await rs.json()
+          if (s.matched && s.matchId) {
+            if (pollRef.current) clearInterval(pollRef.current)
+            router.push(`/game/${s.matchId}?wallet=${encodeURIComponent(myId)}`)
+          }
+        } catch {}
+      }, 1200)
     } catch (e: any) {
-      setMsg(e?.shortMessage || e?.message || 'Stake failed')
+      setMsg(e?.message || 'Queue failed')
     } finally {
       setBusy(false)
     }
   }
 
+  useEffect(() => {
+    const w = qs.get('waiting')
+    if (w) setWaiting(true)
+  }, [qs])
+
   return (
-    <div className="rounded-2xl border border-white/10 bg-white/5 p-4">
-      {!isConnected ? (
-        <div className="grid gap-2">
-          {connectors.map((c) => (
-            <button
-              key={c.id}
-              onClick={() => connect({ connector: c, chainId: base.id })}
-              disabled={connecting}
-              className="px-4 py-2 rounded-xl bg-emerald-500/20 ring-1 ring-emerald-400/40"
-            >
-              Connect with {c.name}
-            </button>
-          ))}
-        </div>
-      ) : (
+    <div className="glass p-5 space-y-4">
+      <div className="text-sm opacity-70">You are: <b>{myId}</b></div>
+
+      {mode !== 'FREE' && (
         <>
-          <div className="flex items-center justify-between mb-3">
-            <div className="text-sm opacity-80">
-              Connected:{' '}
-              <span className="font-semibold">
-                {address!.slice(0, 6)}…{address!.slice(-4)}
-              </span>
-              {ethBal && (
-                <span className="ml-2 opacity-70">
-                  • {Number(ethBal.formatted).toFixed(4)} ETH
-                </span>
-              )}
-            </div>
-            <button
-              onClick={() => disconnect()}
-              className="text-xs px-3 py-1.5 rounded-xl bg-white/10"
-            >
-              Disconnect
-            </button>
-          </div>
-
-          {needSwitch && (
-            <div className="mb-3 p-2 text-xs rounded-lg bg-amber-500/20 border border-amber-500/40">
-              You’re on the wrong network.{' '}
-              <button
-                className="underline"
-                onClick={ensureBase}
-                disabled={switching}
-              >
-                Switch to Base
-              </button>
-            </div>
-          )}
-
-          <div className="grid gap-3">
-            <label className="text-sm opacity-80">Stake token</label>
-            <div className="flex gap-2">
-              {(['USDC', 'ETH'] as TokenKind[]).map((k) => (
-                <button
-                  key={k}
-                  onClick={() => setToken(k)}
-                  className={`px-3 py-1.5 rounded-xl border ${
-                    token === k
-                      ? 'bg-emerald-500/20 border-emerald-400/40'
-                      : 'bg-white/5 border-white/10'
-                  }`}
-                >
-                  {k}
-                </button>
-              ))}
-            </div>
-
-            <label className="text-sm opacity-80">Amount</label>
-            <input
-              value={amount}
-              onChange={(e) => setAmount(e.target.value)}
-              inputMode="decimal"
-              className="bg-white/5 rounded-xl px-3 py-2 border border-white/10"
-              placeholder={token === 'USDC' ? 'e.g. 5.00' : 'e.g. 0.01'}
-            />
-
-            <button
-              onClick={stakeNow}
-              disabled={busy || needSwitch}
-              className="mt-2 px-4 py-2 rounded-xl bg-emerald-500/20 ring-1 ring-emerald-400/40 disabled:opacity-50"
-            >
-              {busy ? 'Processing…' : `Stake ${amount} ${token}`}
-            </button>
-
-            {msg && <div className="text-xs opacity-80 mt-1">{msg}</div>}
-          </div>
+          <label className="block text-sm opacity-80">Amount</label>
+          <input
+            value={amount}
+            onChange={(e) => setAmount(e.target.value)}
+            inputMode="decimal"
+            className="input"
+            placeholder={mode === 'SAFE' ? 'e.g. 5.00 (SAFE pairs same amount)' : 'any amount'}
+          />
         </>
       )}
+
+      {mode === 'FREE' && (
+        <div className="text-sm opacity-80">
+          <b>Free Mode:</b> no stake — quick match with anyone.
+        </div>
+      )}
+
+      <button
+        onClick={queueNow}
+        disabled={busy || waiting}
+        className="btn w-full disabled:opacity-50"
+      >
+        {waiting ? 'Waiting for opponent…' : busy ? 'Processing…' : `Enter ${mode} Queue`}
+      </button>
+
+      {msg && <div className="text-xs mt-1 text-red-600">{msg}</div>}
     </div>
   )
 }
